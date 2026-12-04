@@ -7,14 +7,23 @@ Reads one snapshot {"snapshot_date": ..., "games": [...]} from /input/<id>.in
 
 Approach: two logistic models (one for established games, one for fresh
 launches, plus one pooled model) score every eligible game (visits < 25,000)
-on how likely it is to reach 100,000 visits within 30 days.  Features capture
-sustained growth (log-slopes over 7/14 days, fit quality, acceleration),
-spike-vs-sustain shape (max/median, last/max, days since the peak), staying
-power (favorites share, session length), recency, and the whole platform's
-drift that week.  The week's drift and median growth also decide the
-no-breakout case: a weak, shrinking week yields an empty list.  The list
-length adapts to how many games clear a probability floor, since a short
-list scores far better on quiet weeks with only a couple of breakouts.
+on how likely it is to reach 100,000 visits within 30 days, and that score
+is averaged 50/50 with a second model: a ridge regression on log final
+visits, turned into P(final visits >= 100,000) under a normal residual
+model.  The regression sees the same features plus a projected 30-day total
+(trend-extrapolated from the last-3-day level and the growth slope), the
+daily multiple the game still needs, and fresh-launch shape (slope over its
+nonzero days only, growth since its first nonzero day, days since launch).
+The blend matters because the binary label throws away how close a game
+came: the regression lifts near-the-line games the classifier underrates,
+which is what the quiet weeks turn on.  Features capture sustained growth
+(log-slopes over 7/14 days, fit quality, acceleration), spike-vs-sustain
+shape (max/median, last/max, days since the peak), staying power (favorites
+share, session length), recency, and the whole platform's drift that week.
+The week's drift and median growth also decide the no-breakout case: a weak,
+shrinking week yields an empty list.  The list length adapts to how many
+games clear a probability floor of 0.15, since a short list scores far better
+on quiet weeks with only a couple of breakouts.
 """
 import json
 import math
@@ -55,7 +64,21 @@ MODELS = {
         "weights": [0.338391, 0.30088, -0.0595208, 0.0615109, 0.0615109, -0.0853609, -0.13094, -0.120966, 0.305715, 0.305715, -0.184825, -0.341853, -0.535434, 0.134009, 0.253239, -0.210863, -0.00168647, 0.461277, 0.161465, 0.295748, 0.202989, -0.190407, -0.17676, 0, 0.134009, 0.253239, 0.338391, -0.210863, 0.498303, -0.286508, 0.42062, 0.17677, -0.353641, 0.340434, 0, 0.471062, 0.417242, 0.452806, 0.0475994, 0.00372058],
     },
 }
-P_FLOOR = 0.10
+# --- ridge model: predicts log(final visits) from the same 40 features
+# plus 6 extra ones (see RIDGE_KEYS).  Fitted by ridge regression (lambda
+# 30) on the 12 public practice snapshots (2325 eligible games), target
+# log(final visits at the end of the 30 days).  Turned into a breakout
+# probability with a normal residual model: Phi((pred - log 100000)/sigma).
+RIDGE_KEYS = KEYS + [
+    "proj30", "need_mult", "nz_slope", "launch_growth", "last_over_l3",
+    "nz_age",
+]
+RIDGE_YM = 9.049550184178516
+RIDGE_SIGMA = 0.4710781541712331
+RIDGE_MU = [4.712228743890272, 4.624822707388195, -0.0986617380399736, 0.014944928995248213, 0.014250967803909925, 0.00761275890543263, 0.013887911865089366, -0.022590987085238993, 0.38477130372307183, 0.35986650081263355, 60.8096894820923, 0.6773331513959756, 0.6406094978947476, 0.052467210006016916, 13.898709677419369, 3.5727746340272803, 11.931612903225806, 0.00803580886738354, 0.0005447257894106328, 0.03747116003843399, 11.446982157075968, 47.610795339180406, 109.73187600929094, 0.14365591397849461, 0.007530336388102456, 1.9213333333333336, 0.8021005036311073, 0.13697925545307582, 0.3725345622119865, 5.462795698924731, 0.3913978494623656, 0.09741444220122675, 0.0008378698724612691, 0.011467846605853272, -0.0006939611913383295, 1.369390730892297, 4.968954805203439, 4.52725614158717, 1.6987863021839733, 0.08678214957649823, -1.9466237347668858, 3.3640129388109345, 0.01494492899524822, 0.16690979961260458, 1.0713033853551879, 10.931612903225806]
+RIDGE_SD = [1.5461124279882394, 1.5022400151672886, 1.5481036512848372, 0.08596166589102133, 0.1419741423159666, 0.014802351709870338, 0.03758852734132577, 0.041127827061654694, 0.33523025413368884, 0.31718438978177116, 269.147344907234, 0.26952860714124977, 0.21763157057743895, 0.029846974926636672, 7.748135707201991, 1.5817431155028097, 4.0277599340967605, 0.018642624994410016, 0.0020164958485366425, 0.09311114037343676, 0.07147674885333805, 170.96660519880984, 315.14445600765987, 0.35074049147124814, 0.021821008098649133, 5.513689780574885, 2.004489813927325, 0.3851035665407574, 0.16260607065088292, 4.712191090378182, 0.4880630829089621, 0.5039474024654624, 0.005137057072915154, 0.06685501270114938, 0.10734138270054014, 1.1922852176762284, 1.4145102229274744, 1.5987556877054352, 1.9933455063678573, 0.08428996265822372, 1.8789549890638655, 1.6219018898674153, 0.08596166589102136, 0.9240645620717803, 0.42357405673655757, 4.0277599340967605]
+RIDGE_W = [0.17208001971943623, -0.015625670287827617, 0.04511172312659317, -0.06348132476157708, -0.15992593885082204, -0.06300210556405515, 0.13221959630376018, 0.09239762982969395, 0.09304317146888695, -0.05135430878302813, -0.03796479552137116, 0.029184980295887765, 0.22583544204354802, -0.10631000019777805, -0.008650492486730246, 0.24780411744432518, -0.005702917672928314, -0.06859501920078535, 0.10118067380772719, 0.11200824694013493, -0.003861639785462571, -0.030742415528671827, -0.06837242623884016, 0.2937973937413449, 0.057485520747298874, 0.14354833068381176, 0.09784050190765807, -0.4054440079572054, 0.09201967011888944, -0.0010956679270818775, 0.022270219067423665, -0.08435203221140024, 0.0766970799855976, 0.07421569774392539, -0.1606872125084605, 0.03043470027455524, 0.37585423827409575, 0.2567153030104703, -0.10721633174508455, 0.011922151876434244, 0.5334365895928481, -0.1993145125438672, -0.06348132476158815, -0.10963212671740583, 0.0665592290676172, -0.005702917672928174]
+P_FLOOR = 0.15
 EMPTY_DRIFT = -0.008
 EMPTY_MEDR = -0.012
 
@@ -135,6 +158,32 @@ def features(g, drift, med_log_l3):
     amax = d.index(mx) if d else 0
     dsm = (n - 1 - amax) if n else 0
     log_l3 = math.log(last3 + 1)
+    # Extra features for the ridge model (same definitions as fitted):
+    # projected 30-day total from the last-3-day level and the growth slope,
+    # the daily multiple the game still needs, and fresh-launch shape.
+    nz_idx = [i for i, v in enumerate(d) if v > 0]
+    r_proj = 0.5 * (r7 + r14)
+    if r_proj > 0.20:
+        r_proj = 0.20
+    elif r_proj < -0.02:
+        r_proj = -0.02
+    if r_proj > 0.005:
+        proj30v = last3 * (math.exp(30 * r_proj) - 1) / (math.exp(r_proj) - 1)
+    else:
+        proj30v = 30.0 * last3
+    if proj30v > 3e6:
+        proj30v = 3e6
+    if len(nz_idx) >= 3:
+        mx_nz = sum(nz_idx) / len(nz_idx)
+        log_nz = [math.log(d[i] + 1) for i in nz_idx]
+        my_nz = sum(log_nz) / len(log_nz)
+        den_nz = sum((x - mx_nz) ** 2 for x in nz_idx)
+        nz_slope = (sum((x - mx_nz) * (y - my_nz)
+                        for x, y in zip(nz_idx, log_nz)) / den_nz) \
+            if den_nz > 0 else 0.0
+    else:
+        nz_slope = 0.0
+    first_nz = d[nz_idx[0]] if nz_idx else 0
     return {
         "logL3": log_l3,
         "logL7": math.log(last7 + 1),
@@ -176,6 +225,13 @@ def features(g, drift, med_log_l3):
         "lifetime_avg": math.log(visits / max(1, days) + 1),
         "l3_over_lifetime": last3 / max(1, visits / max(1, days)),
         "sess_x_fav": sess * fav / 10.0,
+        "proj30": math.log(max(1.0, visits + proj30v) / 100000.0),
+        "need_mult": math.log(max(1.0, (100000 - visits) / 30.0)
+                              / max(1.0, last3)),
+        "nz_slope": nz_slope,
+        "launch_growth": math.log(last3 / max(1.0, first_nz)) if nz_idx else 0.0,
+        "last_over_l3": (d[-1] if d else 0) / max(1.0, last3),
+        "nz_age": (n - 1 - nz_idx[0]) if nz_idx else 0,
     }
 
 
@@ -197,6 +253,24 @@ def _prob(feat, model):
     return e / (1.0 + e)
 
 
+def _ridge_prob(feat):
+    """P(final visits >= 100,000) from the ridge model on log final visits,
+    with a normal residual model of standard deviation RIDGE_SIGMA."""
+    pred = RIDGE_YM
+    mu = RIDGE_MU
+    sd = RIDGE_SD
+    w = RIDGE_W
+    for j, k in enumerate(RIDGE_KEYS):
+        zj = (feat[k] - mu[j]) / sd[j]
+        if zj > 15.0:
+            zj = 15.0
+        elif zj < -15.0:
+            zj = -15.0
+        pred += w[j] * zj
+    z = (pred - math.log(100000.0)) / RIDGE_SIGMA
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
 def rank_snapshot(snap):
     games = snap.get("games") or []
     drift, medr = platform_stats(games)
@@ -210,7 +284,8 @@ def rank_snapshot(snap):
         f = features(g, drift, med_log_l3)
         p_all = _prob(f, MODELS["all"])
         p_sub = _prob(f, MODELS["est"] if f["nz"] > 5 else MODELS["new"])
-        p = 0.5 * (p_all + p_sub)
+        p_log = 0.5 * (p_all + p_sub)
+        p = 0.5 * p_log + 0.5 * _ridge_prob(f)
         scored.append((p, str(g.get("id"))))
     scored.sort(key=lambda t: (-t[0], t[1]))
     if not scored:
